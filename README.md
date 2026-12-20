@@ -9,9 +9,11 @@
 [Installation](#installation) · [Utilisation](#utilisation) · [Règles](#règles) · [Limites](#limites)
 
 [![build](https://github.com/mazy06/tenant-leak-detector/actions/workflows/build.yml/badge.svg)](https://github.com/mazy06/tenant-leak-detector/actions/workflows/build.yml)
+[![version](https://img.shields.io/github/v/release/mazy06/tenant-leak-detector?label=version)](https://github.com/mazy06/tenant-leak-detector/releases/latest)
 ![Java 17+](https://img.shields.io/badge/Java-17%2B-orange)
 ![Hibernate · Spring Data](https://img.shields.io/badge/Hibernate%20%C2%B7%20Spring%20Data-59666C)
 ![macOS · Windows · Linux](https://img.shields.io/badge/macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-lightgrey)
+[![Licence MIT](https://img.shields.io/badge/licence-MIT-lightgrey)](LICENSE)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/rapport-sombre.png">
@@ -30,32 +32,30 @@ L'outil lit ton code source et tes migrations, sans le lancer ni se connecter à
 
 ## Installation
 
-Il faut Java 17 ou plus, et Maven pour construire le fichier JAR.
+Il faut Java 17 ou plus. Télécharge `tenant-leak-detector.jar` depuis la [dernière version](https://github.com/mazy06/tenant-leak-detector/releases/latest), ou en ligne de commande :
 
 ```bash
-git clone https://github.com/mazy06/tenant-leak-detector.git
-cd tenant-leak-detector
-mvn package
+curl -LO https://github.com/mazy06/tenant-leak-detector/releases/latest/download/tenant-leak-detector.jar
 ```
 
-Le résultat est `target/tenant-leak-detector.jar`. Il fonctionne seul, sur macOS, Windows et Linux.
+Ce fichier fonctionne seul, sur macOS, Windows et Linux.
 
 ## Utilisation
 
 ```bash
-java -jar target/tenant-leak-detector.jar ~/mon-projet
+java -jar tenant-leak-detector.jar ~/mon-projet
 ```
 
 Pour essayer tout de suite, le dossier `examples` contient du code volontairement fautif :
 
 ```bash
-java -jar target/tenant-leak-detector.jar examples --format html --output rapport.html
+java -jar tenant-leak-detector.jar examples --format html --output rapport.html
 ```
 
 Le champ du tenant est reconnu s'il s'appelle `tenantId`, `organizationId` (ou `orgId`), `organisationId`, `companyId`, `accountId` ou `workspaceId`, ou s'il porte `@TenantId`. Sinon, indique-le :
 
 ```bash
-java -jar target/tenant-leak-detector.jar ~/mon-projet --tenant clientId --shared Country,Currency
+java -jar tenant-leak-detector.jar ~/mon-projet --tenant clientId --shared Country,Currency
 ```
 
 | Option | Effet |
@@ -76,6 +76,7 @@ Avec `--format github`, les problèmes apparaissent directement sur les lignes d
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
+- run: curl -sSLO https://github.com/mazy06/tenant-leak-detector/releases/latest/download/tenant-leak-detector.jar
 - run: java -jar tenant-leak-detector.jar . --since origin/main --format github
 ```
 
@@ -119,5 +120,11 @@ Le niveau dépend de la portée : une écriture sans aucune limite est élevée,
 ## Développement
 
 ```bash
-mvn test
+mvn package
 ```
+
+Le résultat est `target/tenant-leak-detector.jar`.
+
+## Licence
+
+[MIT](LICENSE)
