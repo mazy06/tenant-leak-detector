@@ -24,7 +24,9 @@
 
 Quand plusieurs clients partagent la même base, une seule requête sans condition suffit à mélanger leurs données. `@Filter` et `@TenantId` aident, mais ils ont des trous : le SQL natif n'est jamais filtré, et un `@Filter` ne s'applique pas à `findById`.
 
-L'outil lit ton code source, sans le lancer ni se connecter à une base, et montre les endroits à vérifier.
+La sécurité par ligne de PostgreSQL (RLS) est prise en compte : une table protégée par une politique active ne donne plus d'alerte sur ses requêtes.
+
+L'outil lit ton code source et tes migrations, sans le lancer ni se connecter à une base, et montre les endroits à vérifier.
 
 ## Installation
 
@@ -97,18 +99,21 @@ int purge(Instant limit);
 | TL003 | Élevé | `@Filter` jamais activé |
 | TL004 | Faible | Valeur unique pour tous les tenants confondus |
 | TL005 | Faible à élevé | SQL natif sans condition sur le tenant |
-| TL006 | Faible à élevé | Requête HQL ou méthode Spring Data sans tenant, sur une entité non protégée |
+| TL006 | Faible à élevé | Requête HQL, Criteria ou QueryDSL, ou méthode Spring Data, sans tenant sur une entité non protégée |
 | TL007 | Moyen ou élevé | Chargement par identifiant sans contrôle du tenant |
 | TL008 | Moyen ou élevé | `findAll`, `count` ou `deleteAll` sur toutes les lignes |
 | TL009 | Moyen ou élevé | Cache dont la clé ne contient pas le tenant |
+| TL010 | Élevé | Politique PostgreSQL (RLS) créée, mais inactive |
+| TL011 | Moyen | Politique PostgreSQL sans `FORCE` : le propriétaire de la table la contourne |
 
 Le niveau dépend de la portée : une écriture sans aucune limite est élevée, une lecture limitée par un identifiant est faible.
 
 ## Limites
 
 - C'est une aide à la relecture, pas une preuve : un rapport vide ne garantit pas l'absence de fuite.
-- Un contrôle fait dans une autre méthode, ou par une règle de sécurité PostgreSQL (RLS), n'est pas vu et peut donner une fausse alerte.
-- Les requêtes construites par morceaux, l'API Criteria et QueryDSL ne sont pas analysés.
+- Un contrôle fait dans une autre méthode n'est pas vu et peut donner une fausse alerte.
+- Les politiques PostgreSQL sont lues dans les fichiers SQL, XML et YAML du projet, dans l'ordre de leurs noms. Celles créées à la main dans la base sont inconnues.
+- Les requêtes SQL construites par morceaux et les `Specification` de Spring Data ne sont pas analysées.
 - Seul le code Java est lu, pas Kotlin.
 
 ## Développement

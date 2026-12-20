@@ -9,7 +9,7 @@ import com.github.javaparser.ast.type.*;
 import java.io.IOException;
 import java.nio.file.*;
 import java.util.*;
-import java.util.regex.Pattern;
+import java.util.regex.*;
 import java.util.stream.Stream;
 
 /** Source code of a project: its entities, its repositories and what isolates each tenant. */
@@ -22,6 +22,8 @@ final class Project {
         ClassOrInterfaceDeclaration type;
         String tenantField, tenantColumn;
         Guard guard = Guard.NONE;
+        /** Row level security of PostgreSQL, when a policy about the tenant is enabled on the table. */
+        RowSecurity security;
         final Set<String> filters = new LinkedHashSet<>();
         final Map<String, String> relations = new LinkedHashMap<>();
     }
@@ -30,6 +32,16 @@ final class Project {
         String name, file;
         ClassOrInterfaceDeclaration type;
         Entity entity;
+    }
+
+    /** What the migrations say about the policies of a table. */
+    static final class RowSecurity {
+        boolean enabled, forced;
+        String file, code = "";
+        int line;
+        final Map<String, Boolean> policies = new LinkedHashMap<>();
+
+        boolean active() { return enabled && policies.containsValue(true); }
     }
 
     record Source(String file, CompilationUnit unit, List<com.github.javaparser.ast.comments.Comment> comments) {}
@@ -61,6 +73,7 @@ final class Project {
             v.getInitializer().filter(i -> f.isFinal() || f.findAncestor(ClassOrInterfaceDeclaration.class).map(ClassOrInterfaceDeclaration::isInterface).orElse(false)).map(this::text).ifPresent(t -> constants.put(v.getNameAsString(), t));
         classes.forEach((n, c) -> { if (has(c, "Entity")) entity(c, files.get(n)); });
         classes.forEach((n, c) -> { if (c.isInterface()) repository(c, files.get(n)); });
+        rowSecurity();
     }
 
     private Object parse(Path f) {
@@ -169,5 +182,50 @@ final class Project {
         }
     }
 
+    private static final Pattern SECURITY = Pattern.compile("(?is)\\balter\\s+table\\s+(?:if\\s+exists\\s+)?(?:only\\s+)?([\\w.\"%]+)\\s+(enable|disable|force|no\\s+force)\\s+row\\s+level\\s+security"
+        + "|\\bcreate\\s+policy\\s+([\\w\"]+)\\s+on\\s+([\\w.\"%]+)([^;]*)|\\bdrop\\s+policy\\s+(?:if\\s+exists\\s+)?([\\w\"]+)\\s+on\\s+([\\w.\"]+)");
+
+    /** Reads the policies from the SQL and the changelogs of the project, in the order of their names. */
+    private void rowSecurity() throws IOException {
+        List<Path> scripts;
+        try (Stream<Path> all = Files.walk(base)) { scripts = all.filter(p -> p.toString().toLowerCase(Locale.ROOT).matches(".*\\.(sql|xml|ya?ml)") && !skip(base.relativize(p)) && Files.isRegularFile(p)).sorted().toList(); }
+        for (Path f : scripts) {
+            String text = new String(Files.readAllBytes(f), java.nio.charset.StandardCharsets.UTF_8);
+            String low = text.toLowerCase(Locale.ROOT);
+            if (!low.contains("policy") && !low.contains("security")) continue;
+            // Comments are blanked, not removed, so that the line numbers stay right.
+            text = Pattern.compile("--[^\\n]*|/\\*.*?\\*/|<!--.*?-->", Pattern.DOTALL).matcher(text).replaceAll(m -> m.group().replaceAll("[^\\n]", " "));
+            for (Matcher m = SECURITY.matcher(text); m.find(); ) {
+                String table = m.group(1) != null ? m.group(1) : m.group(4) != null ? m.group(4) : m.group(7);
+                table = table.replace("\"", "").toLowerCase(Locale.ROOT);
+                // EXECUTE format('ALTER TABLE %I …', t) in a loop: the tables are the names listed in the same block.
+                Set<Entity> concerned = new LinkedHashSet<>();
+                if (table.contains("%")) { for (Matcher n = Pattern.compile("'(\\w+)'").matcher(around(text, m.start())); n.find(); ) if (tables.containsKey(n.group(1).toLowerCase(Locale.ROOT))) concerned.add(tables.get(n.group(1).toLowerCase(Locale.ROOT))); }
+                else if (tables.containsKey(table.substring(table.lastIndexOf('.') + 1))) concerned.add(tables.get(table.substring(table.lastIndexOf('.') + 1)));
+                for (Entity e : concerned) {
+                    if (e.security == null) e.security = new RowSecurity();
+                    RowSecurity r = e.security;
+                    if (m.group(2) != null) {
+                        switch (m.group(2).toLowerCase(Locale.ROOT).replaceAll("\\s+", " ")) { case "enable" -> r.enabled = true; case "disable" -> r.enabled = false; case "force" -> r.forced = true; default -> r.forced = false; }
+                    } else if (m.group(3) != null) r.policies.put(m.group(3), mentionsTenant(m.group(5)) || m.group(5).toLowerCase(Locale.ROOT).contains("tenant"));
+                    else r.policies.remove(m.group(6));
+                    if (m.group(2) == null && m.group(3) == null) continue;
+                    r.file = base.relativize(f).toString().replace('\\', '/');
+                    r.line = (int) text.substring(0, m.start()).chars().filter(c -> c == '\n').count() + 1;
+                    r.code = m.group().strip();
+                }
+            }
+        }
+    }
+
+    /** The DO block or the function that contains this position. */
+    private static String around(String text, int at) {
+        for (Matcher b = Pattern.compile("(?s)(\\$\\w*\\$).*?\\1").matcher(text); b.find(); ) if (b.start() <= at && at < b.end()) return b.group();
+        return "";
+    }
+
     boolean belongsToTenant(Entity e) { return e != null && e.tenantField != null && !shared.contains(e.name); }
+
+    /** Can a query reach the rows of another tenant, unless something in the code limits it? */
+    boolean exposed(Entity e) { return belongsToTenant(e) && (e.security == null || !e.security.active()); }
 }

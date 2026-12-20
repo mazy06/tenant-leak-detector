@@ -94,6 +94,41 @@ class DetectorTest {
         assertEquals(List.of(), rules(GUARDED, service("@Cacheable(\"c\") String a(String n) { return n; }")));
     }
 
+    @Test void rowLevelSecurity() throws IOException {
+        String leak = repo("@Query(value = \"delete from invoice\", nativeQuery = true) void a(); Object findByNumber(String n);"), load = service("Invoice a(Long id) { return repo.findById(id).orElseThrow(); }");
+        String policy = "create policy p on public.invoice\n using (tenant_id = current_setting('app.tenant')::bigint);\n", enable = "ALTER TABLE invoice ENABLE ROW LEVEL SECURITY;\n", force = "alter table only \"invoice\" force row level security;\n";
+        Files.writeString(dir.resolve("001.sql"), "-- text\n" + policy + enable + force);
+        assertEquals(List.of(), findings(BARE, leak, load).stream().map(Finding::rule).toList());
+        Files.writeString(dir.resolve("001.sql"), policy + enable);
+        assertEquals(List.of("TL011"), findings(BARE, leak, load).stream().map(Finding::rule).toList());
+        Files.writeString(dir.resolve("001.sql"), policy + "-- " + enable);
+        assertTrue(rules(BARE, leak, load).containsAll(List.of("TL005", "TL006", "TL007", "TL010")));
+        Files.writeString(dir.resolve("001.sql"), policy.replace("tenant_id = current_setting('app.tenant')::bigint", "deleted = false") + enable + force);
+        assertTrue(rules(BARE, leak, load).containsAll(List.of("TL005", "TL006", "TL007")));
+        Files.writeString(dir.resolve("001.sql"), "DO $$ DECLARE t text; BEGIN FOREACH t IN ARRAY ARRAY['other', 'invoice'] LOOP EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);\nEXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);\nEXECUTE format($p$ CREATE POLICY p ON %I USING (tenant_id = 1) $p$, t); END LOOP; END $$;");
+        assertEquals(List.of(), findings(BARE, leak, load).stream().map(Finding::rule).toList());
+        Files.writeString(dir.resolve("001.sql"), policy + enable + force);
+        Files.writeString(dir.resolve("002.xml"), "<sql>DROP POLICY IF EXISTS p ON invoice</sql>");
+        assertTrue(rules(BARE, leak, load).contains("TL005"));
+    }
+
+    @Test void criteria() throws IOException {
+        String read = service("Object a() { var q = cb.createQuery(Invoice.class); var r = q.from(Invoice.class); q.where(cb.equal(r.get(\"number\"), 1)); return em.createQuery(q); }");
+        assertEquals(List.of("TL006"), rules(BARE, read));
+        assertEquals(List.of(), rules(GUARDED, read));
+        assertEquals(List.of(), rules(BARE, read.replace("\"number\"", "\"tenantId\"")));
+        List<Finding> delete = findings(BARE, service("void a() { CriteriaDelete<Invoice> q = cb.createCriteriaDelete(Invoice.class); q.from(Invoice.class); }"));
+        assertEquals(Finding.Severity.HIGH, delete.get(0).severity());
+    }
+
+    @Test void queryDsl() throws IOException {
+        assertEquals(List.of("TL006"), rules(BARE, service("Object a() { return f.selectFrom(QInvoice.invoice).fetch(); }")));
+        assertEquals(List.of("TL006"), rules(BARE, "import static x.QInvoice.invoice;\n" + service("Object a() { return f.select(invoice.number).from(invoice).fetch(); }")));
+        assertEquals(List.of("TL006"), rules(BARE, service("Object a() { QInvoice i = QInvoice.invoice; return f.delete(i).where(i.id.eq(1L)).execute(); }")));
+        assertEquals(List.of(), rules(BARE, service("Object a(Long t) { return f.selectFrom(QInvoice.invoice).where(QInvoice.invoice.tenantId.eq(t)).fetch(); }")));
+        assertEquals(List.of(), rules(BARE, service("Object a() { return repo.delete(invoice); }")));
+    }
+
     @Test void ignoreComment() throws IOException {
         assertEquals(List.of(), rules(GUARDED, repo("\n// tenant-ignore TL005 : tâche d'administration\n@Query(value = \"delete from invoice\", nativeQuery = true) void a();\n")));
     }

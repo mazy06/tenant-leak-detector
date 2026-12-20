@@ -36,7 +36,7 @@ final class Detector {
         }
         p.entities.values().forEach(this::entity);
         p.repositories.values().forEach(this::repository);
-        for (Source s : p.sources) { calls(s); caches(s); }
+        for (Source s : p.sources) { calls(s); builders(s); caches(s); }
         findings.sort(Comparator.comparing(Finding::severity).thenComparing(Finding::file).thenComparing(Finding::line));
         return findings;
     }
@@ -51,8 +51,12 @@ final class Detector {
                     "Ajoute le champ du tenant à " + e.name + ", ou filtre toujours par " + r.getKey() + ". Si elle est vraiment commune, déclare-la avec --shared " + e.name + "."));
             return;
         }
-        if (e.guard == Guard.NONE) add(e.file, e.type, e.name, "TL002", MEDIUM, "Aucune protection automatique sur " + e.name, "L'entité a le champ " + e.tenantField + ", mais ni @TenantId ni @Filter : chaque requête doit penser à filtrer.", "Ajoute @TenantId sur " + e.tenantField + " (Hibernate 6+), ou un @Filter activé à chaque requête.");
-        if (e.guard == Guard.FILTER && !dynamicFilter && e.filters.stream().noneMatch(enabled::contains)) add(e.file, e.type, e.name, "TL003", HIGH, "Filtre jamais activé sur " + e.name, "Un @Filter est inactif par défaut, et aucun enableFilter(\"" + e.filters.iterator().next() + "\") n'existe dans le code.", "Active le filtre au début de chaque requête, ou utilise autoEnabled = true (Hibernate 6.5+).");
+        RowSecurity r = e.security;
+        if (r != null && !r.policies.isEmpty() && !r.enabled) found("TL010", HIGH, "Politique PostgreSQL inactive sur " + e.table, r, e.name, "Une politique existe, mais la sécurité par ligne n'est pas activée sur la table, ou a été désactivée ensuite : PostgreSQL ne l'applique pas.", "ALTER TABLE " + e.table + " ENABLE ROW LEVEL SECURITY;\nALTER TABLE " + e.table + " FORCE ROW LEVEL SECURITY;");
+        else if (r != null && r.active() && !r.forced) found("TL011", MEDIUM, "Politique PostgreSQL ignorée pour le propriétaire de " + e.table, r, e.name, "Sans FORCE, l'utilisateur qui possède la table n'est pas soumis à la politique. C'est souvent le cas de l'application, quand elle lance elle-même les migrations.", "ALTER TABLE " + e.table + " FORCE ROW LEVEL SECURITY;\nOu connecte l'application avec un autre utilisateur que celui des migrations, puis ignore la règle. Un superutilisateur contourne toujours la politique.");
+        boolean exposed = p.exposed(e);
+        if (exposed && e.guard == Guard.NONE) add(e.file, e.type, e.name, "TL002", MEDIUM, "Aucune protection automatique sur " + e.name, "L'entité a le champ " + e.tenantField + ", mais ni @TenantId ni @Filter : chaque requête doit penser à filtrer.", "Ajoute @TenantId sur " + e.tenantField + " (Hibernate 6+), ou un @Filter activé à chaque requête.");
+        if (exposed && e.guard == Guard.FILTER && !dynamicFilter && e.filters.stream().noneMatch(enabled::contains)) add(e.file, e.type, e.name, "TL003", HIGH, "Filtre jamais activé sur " + e.name, "Un @Filter est inactif par défaut, et aucun enableFilter(\"" + e.filters.iterator().next() + "\") n'existe dans le code.", "Active le filtre au début de chaque requête, ou utilise autoEnabled = true (Hibernate 6.5+).");
         AnnotationExpr table = Project.get(e.type, "Table");
         Expression unique = table == null ? null : Project.member(table, "uniqueConstraints");
         if (unique != null) for (AnnotationExpr u : unique.findAll(AnnotationExpr.class)) {
@@ -80,7 +84,7 @@ final class Detector {
                 String text = Project.member(q, "value") == null ? null : p.text(Project.member(q, "value"));
                 Expression flag = Project.member(q, "nativeQuery");
                 if (text != null) query(text, flag != null && flag.toString().equals("true") || q.getNameAsString().equals("NativeQuery"), r.entity, r.file, m, where);
-            } else if (DERIVED.matcher(m.getNameAsString()).matches() && p.belongsToTenant(r.entity) && r.entity.guard == Guard.NONE && !p.mentionsTenant(m.getNameAsString() + " " + m.getParameters()))
+            } else if (DERIVED.matcher(m.getNameAsString()).matches() && p.exposed(r.entity) && r.entity.guard == Guard.NONE && !p.mentionsTenant(m.getNameAsString() + " " + m.getParameters()))
                 add(r.file, m, where, "TL006", MEDIUM, "Requête sans tenant : " + where, r.entity.name + " n'a pas de protection automatique, et ni le nom ni les paramètres de la méthode ne parlent du tenant.", "Ajoute le tenant à la méthode, par exemple " + m.getNameAsString() + "And" + cap(r.entity.tenantField) + "(…), ou protège l'entité.");
         }
     }
@@ -89,7 +93,7 @@ final class Detector {
         Set<Entity> touched = new LinkedHashSet<>();
         for (Matcher m = (sql ? SQL_TABLE : HQL_ENTITY).matcher(text); m.find(); ) {
             Entity e = sql ? p.tables.get(m.group(1).toLowerCase(Locale.ROOT)) : m.group(1).startsWith("#") ? current : p.entities.get(m.group(1));
-            if (p.belongsToTenant(e)) touched.add(e);
+            if (p.exposed(e)) touched.add(e);
         }
         if (touched.isEmpty() || p.mentionsTenant(conditions(text))) return;
         // "where id = :id" reaches one row, or the rows of one parent: the risk depends on where the id comes from.
@@ -127,7 +131,7 @@ final class Detector {
                     if (text != null) query(text, false, null, s.file(), m, where);
                 }
                 Entity e = target(m, vars);
-                if (!p.belongsToTenant(e) || e.guard == Guard.TENANT_ID) continue;
+                if (!p.exposed(e) || e.guard == Guard.TENANT_ID) continue;
                 if (BY_ID.contains(name) || Set.of("find", "getReference", "get", "load", "byId").contains(name)) {
                     if (checked(m)) continue;
                     add(s.file(), m, where, "TL007", request(c) ? HIGH : MEDIUM, "Accès par identifiant sans contrôle du tenant : " + e.name,
@@ -154,6 +158,46 @@ final class Detector {
     }
 
     private static boolean request(ClassOrInterfaceDeclaration c) { return Project.has(c, "RestController") || Project.has(c, "Controller"); }
+
+    // ---- Criteria and QueryDSL --------------------------------------------------------------
+
+    /** Queries built in Java: the method that chooses the entity must talk about the tenant. */
+    private void builders(Source s) {
+        List<MethodCallExpr> starts = s.unit().findAll(MethodCallExpr.class, c -> c.getArguments().size() == 1 && Set.of("from", "selectFrom", "update", "delete").contains(c.getNameAsString()));
+        if (starts.isEmpty()) return;
+        List<VariableDeclarator> variables = s.unit().findAll(VariableDeclarator.class);
+        // QueryDSL names the entity Invoice through the class QInvoice and its field invoice.
+        Map<String, Entity> types = new HashMap<>(), q = new HashMap<>();
+        for (Entity e : p.entities.values()) if (p.exposed(e) && e.guard == Guard.NONE) {
+            String type = "Q" + e.type.getNameAsString(), field = Character.toLowerCase(type.charAt(1)) + type.substring(2);
+            types.put(type, e);
+            q.put(type + "." + field, e);
+            if (s.unit().getImports().stream().anyMatch(i -> i.isStatic() && (i.getNameAsString().endsWith("." + type) && i.isAsterisk() || i.getNameAsString().endsWith("." + type + "." + field)))) q.put(field, e);
+        }
+        for (VariableDeclarator v : variables) {
+            Entity e = types.get(v.getInitializer().filter(FieldAccessExpr.class::isInstance).map(i -> ((FieldAccessExpr) i).getScope().toString()).filter(types::containsKey).orElse(v.getTypeAsString()));
+            if (e != null) q.put(v.getNameAsString(), e);
+        }
+        Set<MethodDeclaration> methods = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (MethodCallExpr start : starts) {
+            MethodDeclaration m = start.findAncestor(MethodDeclaration.class).orElse(null);
+            if (m == null || !methods.add(m)) continue;
+            String body = m.toString();
+            if (p.mentionsTenant(body) || body.toLowerCase(Locale.ROOT).contains("tenant")) continue;
+            Set<Entity> seen = new HashSet<>();
+            for (MethodCallExpr c : m.findAll(MethodCallExpr.class)) {
+                if (!Set.of("from", "selectFrom", "update", "delete").contains(c.getNameAsString()) || c.getArguments().size() != 1) continue;
+                Expression a = c.getArgument(0);
+                boolean criteria = a instanceof ClassExpr;
+                Entity e = criteria ? c.getNameAsString().equals("from") ? p.entities.get(((ClassExpr) a).getTypeAsString()) : null : q.get(a.toString());
+                if (!p.exposed(e) || e.guard != Guard.NONE || !seen.add(e)) continue;
+                boolean write = criteria ? body.matches("(?s).*\\b(CriteriaDelete|CriteriaUpdate|createCriteriaDelete|createCriteriaUpdate)\\b.*") : c.getNameAsString().matches("update|delete");
+                boolean one = Pattern.compile("get\\(\"(\\w+I|i)d\"\\)|_\\.(\\w+I|i)d\\b|\\.(\\w+I|i)d\\.(eq|in)\\(").matcher(body).find();
+                String where = m.findAncestor(ClassOrInterfaceDeclaration.class).map(k -> k.getNameAsString() + ".").orElse("") + m.getNameAsString();
+                add(s.file(), c, where, "TL006", level(write, one), (write ? "Écriture" : "Requête") + (criteria ? " Criteria" : " QueryDSL") + " sans tenant : " + e.name, e.name + " n'a ni @TenantId ni @Filter, et la méthode ne parle jamais du tenant.", "Ajoute une condition sur " + e.tenantField + ", ou protège l'entité.");
+            }
+        }
+    }
 
     // ---- Caches ----------------------------------------------------------------------------
 
@@ -185,6 +229,10 @@ final class Detector {
         if (ignored(file, at, rule)) return;
         String code = at instanceof ClassOrInterfaceDeclaration c ? String.join("\n", c.getAnnotations().stream().map(Object::toString).toList()) + "\nclass " + c.getNameAsString() : at.toString();
         findings.add(new Finding(rule, severity, title, file, line, where, why, fix, code.length() > 900 ? code.substring(0, 900) + "…" : code));
+    }
+
+    private void found(String rule, Finding.Severity severity, String title, RowSecurity at, String where, String why, String fix) {
+        findings.add(new Finding(rule, severity, title, at.file, at.line, where, why, fix, at.code));
     }
 
     /** A comment "tenant-ignore TL005" in the member, or right above it, silences the rule. */
